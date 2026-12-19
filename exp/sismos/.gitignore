@@ -1,0 +1,22 @@
+# R / RStudio / renv
+.Rproj.user/
+.Rhistory
+.RData
+.Ruserdata
+renv/library/
+renv/staging/
+renv/python/
+renv/local/
+
+# Saídas intermédias do knitr / rmarkdown (mantém o .html final se quiseres)
+*_cache/
+*_files/
+
+# Figuras locais e caches de descarga (se não quiseres versionar)
+*.pdf
+*.png
+*.Rda
+
+# Sistema
+.DS_Store
+Thumbs.db
