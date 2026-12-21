@@ -7,6 +7,7 @@
 !dashboard/dados/
 
 # Permitir apenas os ficheiros pretendidos
+!index.html
 !blc.html
 !plv.html
 !dashboard/*.Rmd
