@@ -7,11 +7,11 @@
 !dashboard/dados/
 
 # Permitir apenas os ficheiros pretendidos
-!index.html
 !blc.html
 !plv.html
+!sak.html
 !dashboard/*.Rmd
-!dashboard/dados/**
+#!dashboard/dados/**
 
 # Excluir artefactos comuns do R/knitr
 *_files/
