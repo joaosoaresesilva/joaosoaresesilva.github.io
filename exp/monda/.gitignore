@@ -1,0 +1,17 @@
+# Ignorar tudo por defeito dentro de exp/monda/
+*
+!.gitignore
+
+# Permitir descer até às pastas-alvo
+!dashboard/
+!dashboard/dados/
+
+# Permitir apenas os ficheiros pretendidos
+!blc.html
+!plv.html
+!dashboard/*.Rmd
+!dashboard/dados/**
+
+# Excluir artefactos comuns do R/knitr
+*_files/
+*_cache/
