@@ -1,0 +1,761 @@
+---
+title: "Untitled"
+author: "João Soares e Silva"
+date: "2026-12-26"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+
+
+
+
+
+```{r teste-wfs, message=TRUE, warning=TRUE}
+# 1. Consultar capacidades do serviço WFS
+
+url_cap <- paste0(
+  "https://services.seismofaults.eu/EFSM20/ows",
+  "?service=WFS&request=GetCapabilities"
+)
+
+cap <- tryCatch(
+  readLines(url_cap, warn = FALSE),
+  error = function(e) {
+    message("Erro GetCapabilities: ", conditionMessage(e))
+    NULL
+  }
+)
+
+if (!is.null(cap)) {
+  cat("Serviço WFS contactado.\n")
+  cat("Referências a EFSM20_CF_TOP:\n")
+  print(grep(
+    "EFSM20_CF_TOP",
+    cap,
+    value = TRUE
+  ))
+}
+
+# 2. Pedir a camada de falhas
+
+url_top <- paste0(
+  "https://services.seismofaults.eu/EFSM20/ows",
+  "?service=WFS",
+  "&version=1.1.0",
+  "&request=GetFeature",
+  "&typeName=EFSM20_CF_TOP",
+  "&outputFormat=application/json",
+  "&srsName=EPSG:4326"
+)
+
+falhas_teste <- tryCatch(
+  sf::st_read(url_top, quiet = FALSE),
+  error = function(e) {
+    message("Erro na leitura das falhas: ",
+            conditionMessage(e))
+    NULL
+  }
+)
+
+# 3. Mostrar resultado
+
+if (!is.null(falhas_teste) && nrow(falhas_teste) > 0) {
+
+  cat("\nFalhas recebidas:", nrow(falhas_teste), "\n")
+
+  print(names(falhas_teste))
+
+  print(table(
+    sf::st_geometry_type(falhas_teste)
+  ))
+
+  print(head(sf::st_drop_geometry(falhas_teste)))
+
+} else {
+
+  cat("\nNão foi possível obter as falhas.\n")
+
+}
+```
+
+
+```{r dados-base, message=FALSE, warning=FALSE}
+
+
+# ============================================================
+# DADOS-BASE — SISMOS PORTUGAL
+# Falhas sísmicas EFSM20 + sismos USGS
+# ============================================================
+
+# ------------------------------------------------------------
+# 1. CONFIGURAÇÃO
+# ------------------------------------------------------------
+
+dir.create("dados", showWarnings = FALSE, recursive = TRUE)
+
+# Limites geográficos de Portugal e área envolvente
+bbox_pt <- c(
+  xmin = -11.5,
+  ymin = 36.0,
+  xmax = -5.5,
+  ymax = 43.0
+)
+
+# Endereço WFS anunciado pelo servidor no GetCapabilities
+wfs_url <- "https://services.seismofaults.eu/EFSM20/wfs"
+
+# Camada WFS: traçado superior dos planos de falha
+# wfs_layer <- "EFSM20:EFSM20_CF_TOP"
+
+wfs_layer <- "EFSM20:efsm20_cf_top"
+
+# Ficheiro local para guardar as falhas
+ficheiro_falhas <- "dados/falhas_ativas.gpkg"
+
+# Ficheiro local para guardar os sismos USGS
+ficheiro_sismos <- "dados/sismos_usgs_cache.rds"
+
+
+# ------------------------------------------------------------
+# 2. PREPARAÇÃO DAS GEOMETRIAS
+# ------------------------------------------------------------
+
+preparar_falhas <- function(sf_obj) {
+
+  if (is.null(sf_obj) || nrow(sf_obj) == 0) {
+    return(NULL)
+  }
+
+  sf_obj <- tryCatch(
+    sf::st_zm(sf_obj, drop = TRUE, what = "ZM"),
+    error = function(e) sf_obj
+  )
+
+  sf_obj <- sf::st_make_valid(sf_obj)
+
+  if (is.na(sf::st_crs(sf_obj))) {
+    stop("A camada de falhas não tem sistema de coordenadas definido.")
+  }
+
+  sf_obj <- sf::st_transform(sf_obj, 4326)
+
+  sf_obj
+}
+
+
+# ------------------------------------------------------------
+# 3. LEITURA DAS FALHAS SÍSMICAS EFSM20
+# ------------------------------------------------------------
+
+carregar_falhas_oficiais <- function(
+    gpkg_local = ficheiro_falhas,
+    bbox_pt = bbox_pt
+) {
+
+  message("\nA contactar o serviço WFS EFSM20...")
+
+  sf_obj <- NULL
+
+  # Duas formas de resposta:
+  # 1. GeoJSON
+  # 2. GML, caso o servidor não disponibilize GeoJSON
+
+  formatos <- c("application/json", NA_character_)
+
+  for (formato in formatos) {
+
+    message(
+      "A tentar formato: ",
+      ifelse(is.na(formato), "GML (formato predefinido)", formato)
+    )
+
+    resposta <- tryCatch({
+
+      argumentos <- list(
+        service = "WFS",
+        version = "2.0.0",
+        request = "GetFeature",
+        typeNames = wfs_layer,
+        count = "10000",
+        srsName = "EPSG:4326"
+      )
+
+      if (!is.na(formato)) {
+        argumentos$outputFormat <- formato
+      }
+
+      req <- do.call(
+        httr2::req_url_query,
+        c(list(httr2::request(wfs_url)), argumentos)
+      ) |>
+        httr2::req_timeout(180)
+
+      httr2::req_perform(req)
+
+    }, error = function(e) {
+
+      message("Erro no pedido WFS: ", conditionMessage(e))
+      NULL
+
+    })
+
+    if (is.null(resposta)) {
+      next
+    }
+
+    codigo_http <- httr2::resp_status(resposta)
+
+    if (codigo_http != 200) {
+
+      message("Resposta HTTP: ", codigo_http)
+      next
+
+    }
+
+    conteudo <- httr2::resp_body_string(resposta)
+
+    # Detectar respostas de erro XML do servidor
+    if (grepl(
+      "ExceptionReport|ServiceException|ExceptionText",
+      conteudo,
+      ignore.case = TRUE
+    )) {
+
+      message(
+        "O servidor devolveu uma excepção WFS:\n",
+        substr(conteudo, 1, 1000)
+      )
+
+      next
+    }
+
+    # Guardar a resposta num ficheiro temporário
+    extensao <- if (is.na(formato)) ".gml" else ".geojson"
+
+    ficheiro_tmp <- tempfile(fileext = extensao)
+
+    writeBin(
+      httr2::resp_body_raw(resposta),
+      ficheiro_tmp
+    )
+
+    # Ler a geometria
+    sf_obj <- tryCatch({
+
+      sf::st_read(
+        ficheiro_tmp,
+        quiet = TRUE
+      )
+
+    }, error = function(e) {
+
+      message("Erro ao interpretar a resposta: ", conditionMessage(e))
+      NULL
+
+    })
+
+    unlink(ficheiro_tmp)
+
+    if (!is.null(sf_obj) && nrow(sf_obj) > 0) {
+      break
+    }
+
+  }
+
+
+  # ----------------------------------------------------------
+  # 3.1. RECUPERAR CACHE SE O SERVIÇO NÃO RESPONDER
+  # ----------------------------------------------------------
+
+  if (
+    (is.null(sf_obj) || nrow(sf_obj) == 0) &&
+    file.exists(gpkg_local)
+  ) {
+
+    message("A utilizar a cópia local das falhas.")
+
+    sf_obj <- tryCatch(
+      sf::st_read(gpkg_local, quiet = TRUE),
+      error = function(e) NULL
+    )
+
+  }
+
+
+  if (is.null(sf_obj) || nrow(sf_obj) == 0) {
+
+    message("Não foi possível obter as falhas sísmicas.")
+    return(NULL)
+
+  }
+
+
+  # ----------------------------------------------------------
+  # 3.2. NORMALIZAR E RECORTAR PARA A ÁREA DE ESTUDO
+  # ----------------------------------------------------------
+
+  sf_obj <- tryCatch(
+    preparar_falhas(sf_obj),
+    error = function(e) {
+      message("Erro na preparação das falhas: ", conditionMessage(e))
+      NULL
+    }
+  )
+
+  if (is.null(sf_obj)) {
+    return(NULL)
+  }
+
+  sf_obj <- tryCatch({
+
+    sf::st_crop(
+      sf_obj,
+      xmin = bbox_pt["xmin"],
+      ymin = bbox_pt["ymin"],
+      xmax = bbox_pt["xmax"],
+      ymax = bbox_pt["ymax"]
+    )
+
+  }, error = function(e) {
+
+    message("Erro no recorte geográfico: ", conditionMessage(e))
+    NULL
+
+  })
+
+
+  if (is.null(sf_obj) || nrow(sf_obj) == 0) {
+
+    message("Não existem falhas na área geográfica seleccionada.")
+    return(NULL)
+
+  }
+
+
+  # ----------------------------------------------------------
+  # 3.3. GUARDAR CACHE LOCAL
+  # ----------------------------------------------------------
+
+  tryCatch({
+
+    sf::st_write(
+      sf_obj,
+      gpkg_local,
+      delete_dsn = TRUE,
+      quiet = TRUE
+    )
+
+    message("Cópia local das falhas actualizada.")
+
+  }, error = function(e) {
+
+    message("Aviso: não foi possível actualizar o cache.")
+
+  })
+
+
+  message(
+    "Falhas sísmicas carregadas: ",
+    nrow(sf_obj)
+  )
+
+  sf_obj
+}
+
+
+# ------------------------------------------------------------
+# 4. IDENTIFICAÇÃO DO TIPO DE FALHA
+# ------------------------------------------------------------
+
+resolver_falhas_estilo <- function(falhas_sf) {
+
+  if (is.null(falhas_sf) || nrow(falhas_sf) == 0) {
+    return(NULL)
+  }
+
+  colunas <- setdiff(
+    names(falhas_sf),
+    attr(falhas_sf, "sf_column")
+  )
+
+  # Campo utilizado no modelo EFSM20
+  coluna_tipo <- colunas[
+    tolower(colunas) == "faulttype"
+  ]
+
+  if (length(coluna_tipo) > 0) {
+
+    valores <- as.character(
+      falhas_sf[[coluna_tipo[1]]]
+    )
+
+    # Correspondência dos códigos EFSM20
+    descricao <- c(
+      "R"  = "Falha inversa",
+      "N"  = "Falha normal",
+      "RL" = "Desligamento direito",
+      "LL" = "Desligamento esquerdo"
+    )
+
+    valores_originais <- valores
+
+    valores[is.na(valores) | trimws(valores) == ""] <-
+      "Não especificado"
+
+    codigos <- valores %in% names(descricao)
+
+    valores[codigos] <- unname(
+      descricao[valores[codigos]]
+    )
+
+    falhas_sf$.tipo_falha <- valores
+
+    tem_tipo <- TRUE
+
+  } else {
+
+    falhas_sf$.tipo_falha <- "Falha"
+    tem_tipo <- FALSE
+
+  }
+
+
+  # Identificar o tipo de geometria
+  geom_tipos <- unique(
+    as.character(
+      sf::st_geometry_type(
+        falhas_sf,
+        by_geometry = TRUE
+      )
+    )
+  )
+
+  e_poligono <- any(
+    geom_tipos %in% c("POLYGON", "MULTIPOLYGON")
+  )
+
+
+  list(
+    dados = falhas_sf,
+    tem_tipo = tem_tipo,
+    e_poligono = e_poligono
+  )
+
+}
+
+
+# Executar carregamento das falhas
+falhas_sf <- carregar_falhas_oficiais()
+
+falhas_cfg <- resolver_falhas_estilo(falhas_sf)
+
+
+# ------------------------------------------------------------
+# 5. DADOS SÍSMICOS USGS
+# ------------------------------------------------------------
+
+url_usgs <- paste0(
+  "https://earthquake.usgs.gov/fdsnws/event/1/query?",
+  "format=geojson",
+  "&starttime=1970-01-01",
+  "&minlatitude=36.0",
+  "&maxlatitude=43.0",
+  "&minlongitude=-11.5",
+  "&maxlongitude=-5.5",
+  "&minmagnitude=1.5"
+)
+
+
+# ------------------------------------------------------------
+# 6. FUNÇÃO DE LEITURA DOS SISMOS
+# ------------------------------------------------------------
+
+ler_sismos_usgs <- function(
+    url,
+    cache_rds = ficheiro_sismos
+) {
+
+  message("\nA obter dados sísmicos do USGS...")
+
+  out <- NULL
+
+  # Primeira tentativa: leitura directa
+  out <- tryCatch(
+    sf::st_read(url, quiet = TRUE),
+    error = function(e) NULL
+  )
+
+
+  # Segunda tentativa: descarregar GeoJSON
+  if (is.null(out)) {
+
+    message("Leitura directa falhou. A tentar descarregar GeoJSON.")
+
+    tmp <- tempfile(fileext = ".geojson")
+
+    ok <- tryCatch({
+
+      utils::download.file(
+        url,
+        destfile = tmp,
+        mode = "wb",
+        method = "libcurl",
+        quiet = TRUE
+      ) == 0
+
+    }, error = function(e) FALSE)
+
+
+    if (ok && file.exists(tmp) && file.info(tmp)$size > 0) {
+
+      out <- tryCatch(
+        sf::st_read(tmp, quiet = TRUE),
+        error = function(e) NULL
+      )
+
+    }
+
+    unlink(tmp)
+
+  }
+
+
+  # Terceira tentativa: utilizar cache
+  if (is.null(out) || nrow(out) == 0) {
+
+    if (file.exists(cache_rds)) {
+
+      message("A utilizar cache local dos sismos.")
+
+      out <- tryCatch(
+        readRDS(cache_rds),
+        error = function(e) NULL
+      )
+
+    }
+
+  }
+
+
+  if (is.null(out) || nrow(out) == 0) {
+
+    stop("Não foi possível obter os dados do USGS nem utilizar o cache.")
+
+  }
+
+
+  # ----------------------------------------------------------
+  # 6.1. EXTRAIR COORDENADAS
+  # ----------------------------------------------------------
+
+  if (!all(c("lon", "lat") %in% names(out))) {
+
+    coords <- sf::st_coordinates(out)
+
+    out$lon <- coords[, 1]
+    out$lat <- coords[, 2]
+
+    out$depth <- if (ncol(coords) >= 3) {
+      round(coords[, 3], 1)
+    } else {
+      NA_real_
+    }
+
+  }
+
+
+  # ----------------------------------------------------------
+  # 6.2. DATA E HORA
+  # ----------------------------------------------------------
+
+  if ("time" %in% names(out)) {
+
+    out$data_utc <- as.POSIXct(
+      out$time / 1000,
+      origin = "1970-01-01",
+      tz = "UTC"
+    )
+
+  }
+
+
+  # Garantir a existência dos campos utilizados nos mapas
+  if (!"depth" %in% names(out)) {
+    out$depth <- NA_real_
+  }
+
+  if (!"mag" %in% names(out)) {
+    stop("O campo mag não existe nos dados USGS.")
+  }
+
+
+  # Remover registos sem coordenadas ou magnitude
+  out <- dplyr::filter(
+    out,
+    !is.na(lon),
+    !is.na(lat),
+    !is.na(mag)
+  )
+
+
+  # ----------------------------------------------------------
+  # 6.3. GUARDAR CACHE
+  # ----------------------------------------------------------
+
+  dir.create(
+    dirname(cache_rds),
+    recursive = TRUE,
+    showWarnings = FALSE
+  )
+
+  saveRDS(out, cache_rds)
+
+  message(
+    "Sismos USGS carregados: ",
+    nrow(out)
+  )
+
+  out
+
+}
+
+
+# Executar leitura dos sismos
+sismos_sf <- ler_sismos_usgs(url_usgs)
+
+# Versão sem geometria
+sismos_df <- sf::st_drop_geometry(sismos_sf)
+
+
+# ------------------------------------------------------------
+# 7. IDENTIFICAR SISMOS DOS ÚLTIMOS SETE DIAS
+# ------------------------------------------------------------
+
+limite_7d <- as.POSIXct(
+  Sys.time(),
+  tz = "UTC"
+) - as.difftime(7, units = "days")
+
+sismos_recentes <- dplyr::filter(
+  sismos_sf,
+  !is.na(data_utc),
+  data_utc >= limite_7d
+)
+
+
+# ------------------------------------------------------------
+# 8. FRONTEIRAS DE PORTUGAL E ESPANHA
+# ------------------------------------------------------------
+
+iberia <- rnaturalearth::ne_countries(
+  scale = "medium",
+  returnclass = "sf"
+) |>
+  dplyr::filter(
+    admin %in% c("Portugal", "Spain")
+  ) |>
+  sf::st_crop(
+    xmin = -10.5,
+    xmax = -5.5,
+    ymin = 36.5,
+    ymax = 42.5
+  )
+
+
+# ------------------------------------------------------------
+# 9. CIDADES PORTUGUESAS
+# ------------------------------------------------------------
+
+cidades <- data.frame(
+
+  nome = c(
+    "Lisboa",
+    "Porto",
+    "Coimbra",
+    "Braga",
+    "Évora",
+    "Faro",
+    "Bragança"
+  ),
+
+  lon = c(
+    -9.14,
+    -8.61,
+    -8.43,
+    -8.42,
+    -7.91,
+    -7.93,
+    -6.76
+  ),
+
+  lat = c(
+    38.72,
+    41.15,
+    40.21,
+    41.55,
+    38.57,
+    37.02,
+    41.81
+  ),
+
+  nudge_y = c(
+    0,
+    0,
+    0,
+    0,
+    0,
+    0.20,
+    0
+  )
+
+) |>
+  sf::st_as_sf(
+    coords = c("lon", "lat"),
+    crs = 4326,
+    remove = FALSE
+  )
+
+
+# ------------------------------------------------------------
+# 10. RESUMO DOS DADOS
+# ------------------------------------------------------------
+
+cat("\n")
+cat("====================================\n")
+cat("RESUMO DOS DADOS SÍSMICOS\n")
+cat("====================================\n")
+
+cat(
+  "Falhas sísmicas: ",
+  ifelse(is.null(falhas_sf), 0, nrow(falhas_sf)),
+  "\n",
+  sep = ""
+)
+
+cat(
+  "Sismos históricos: ",
+  nrow(sismos_sf),
+  "\n",
+  sep = ""
+)
+
+cat(
+  "Sismos nos últimos 7 dias: ",
+  nrow(sismos_recentes),
+  "\n",
+  sep = ""
+)
+
+cat("====================================\n")
+
+```
+
+
+
+
+
+

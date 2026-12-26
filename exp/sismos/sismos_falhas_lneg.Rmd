@@ -1,0 +1,408 @@
+---
+title: "Sismos Portugal"
+author: "João Soares e Silva"
+date: "2026-12-26"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = TRUE, warning = FALSE)
+
+library(sf)
+library(dplyr)
+library(ggplot2)
+library(rnaturalearth)
+library(rnaturalearthdata)
+library(ggrepel)
+library(leaflet)
+library(htmlwidgets)
+library(xml2)
+```
+
+```{r dados-base}
+# 1. Preparação defensiva de camadas de falhas
+preparar_falhas <- function(sf_obj) {
+  if (is.null(sf_obj) || nrow(sf_obj) == 0) return(NULL)
+  sf_obj |>
+    sf::st_zm(drop = TRUE, what = "ZM") |>
+    sf::st_make_valid() |>
+    sf::st_transform(4326)
+}
+
+# Lê, prepara e recorta; devolve NULL (com aviso) se falhar
+ler_falhas <- function(origem, bbox, nome) {
+  tryCatch(
+    {
+      x <- preparar_falhas(sf::st_read(origem, quiet = TRUE))
+      x <- sf::st_crop(x, xmin = bbox[1], ymin = bbox[2], xmax = bbox[3], ymax = bbox[4])
+      if (nrow(x) == 0) NULL else x
+    },
+    error = function(e) {
+      message("Aviso ", nome, ": ", conditionMessage(e))
+      NULL
+    }
+  )
+}
+
+carregar_falhas_oficiais <- function(
+  gpkg_local = "dados/falhas_ativas.gpkg",
+  bbox_pt    = c(-11.5, 36.0, -5.5, 43.0),
+  typename   = "EFSM20:efsm20_cf_faulttypes"
+) {
+  wfs_url <- paste0(
+    "https://services.seismofaults.eu/EFSM20/ows",
+    "?service=WFS&version=2.0.0&request=GetFeature",
+    "&typeName=", typename,
+    "&outputFormat=application/json"
+  )
+  gem_url <- paste0(
+    "https://raw.githubusercontent.com/GEMScienceTools/gem-global-active-faults/",
+    "master/geojson/gem_active_faults_harmonized.geojson"
+  )
+
+  # Ordem: EFSM20, cache local, GEM
+  sf_obj <- ler_falhas(wfs_url, bbox_pt, "WFS EFSM20")
+
+  if (is.null(sf_obj) && file.exists(gpkg_local)) {
+    message("A usar a cache local de falhas.")
+    return(preparar_falhas(sf::st_read(gpkg_local, quiet = TRUE)))
+  }
+
+  if (is.null(sf_obj)) {
+    message("A tentar a base de falhas ativas da GEM.")
+    sf_obj <- ler_falhas(gem_url, bbox_pt, "GEM")
+  }
+
+  if (is.null(sf_obj)) {
+    message("Nenhuma fonte de falhas disponível.")
+    return(NULL)
+  }
+
+  dir.create(dirname(gpkg_local), recursive = TRUE, showWarnings = FALSE)
+  try(sf::st_write(sf_obj, gpkg_local, delete_dsn = TRUE, quiet = TRUE), silent = TRUE)
+  sf_obj
+}
+
+resolver_falhas_estilo <- function(
+  falhas_sf,
+  candidatos = c("fault_type", "faulttype", "slip_type", "tipo", "type", "class", "subtype")
+) {
+  if (is.null(falhas_sf) || nrow(falhas_sf) == 0) return(NULL)
+
+  cols_disp <- setdiff(names(falhas_sf), attr(falhas_sf, "sf_column"))
+  col_match <- intersect(tolower(candidatos), tolower(cols_disp))
+
+  if (length(col_match) > 0) {
+    col_tipo <- cols_disp[match(col_match[1], tolower(cols_disp))]
+    vals <- as.character(falhas_sf[[col_tipo]])
+    vals[is.na(vals) | trimws(vals) == ""] <- "Não especificado"
+    falhas_sf$.tipo_falha <- vals
+    tem_tipo <- TRUE
+  } else {
+    falhas_sf$.tipo_falha <- "Falha"
+    tem_tipo <- FALSE
+  }
+
+  geom_tipos <- unique(as.character(sf::st_geometry_type(falhas_sf, by_geometry = TRUE)))
+
+  list(
+    dados      = falhas_sf,
+    tem_tipo   = tem_tipo,
+    e_poligono = any(geom_tipos %in% c("POLYGON", "MULTIPOLYGON"))
+  )
+}
+
+falhas_sf  <- carregar_falhas_oficiais()
+falhas_cfg <- resolver_falhas_estilo(falhas_sf)
+message("Falhas carregadas: ", if (is.null(falhas_sf)) 0 else nrow(falhas_sf))
+
+# 2. Sismos USGS (com fallback para ficheiro temporário e cache)
+url_usgs <- paste0(
+  "https://earthquake.usgs.gov/fdsnws/event/1/query?format=geojson",
+  "&starttime=1970-01-01",
+  "&minlatitude=36.0&maxlatitude=43.0",
+  "&minlongitude=-11.5&maxlongitude=-5.5",
+  "&minmagnitude=1.5"
+)
+
+ler_sismos_usgs <- function(url, cache_rds = "dados/sismos_usgs_cache.rds") {
+  out <- tryCatch(sf::st_read(url, quiet = TRUE), error = function(e) NULL)
+  if (is.null(out)) {
+    tmp <- tempfile(fileext = ".geojson")
+    on.exit(unlink(tmp), add = TRUE)
+    ok <- tryCatch(
+      utils::download.file(url, destfile = tmp, mode = "wb", method = "libcurl", quiet = TRUE) == 0,
+      error = function(e) FALSE
+    )
+    if (ok && file.exists(tmp) && file.info(tmp)$size > 0) {
+      out <- sf::st_read(tmp, quiet = TRUE)
+    }
+  }
+  if (is.null(out) && file.exists(cache_rds)) return(readRDS(cache_rds))
+  if (is.null(out)) stop("Sem acesso ao USGS nem cache local.")
+
+  coords <- sf::st_coordinates(out)
+  out$lon      <- coords[, 1]
+  out$lat      <- coords[, 2]
+  out$depth    <- if (ncol(coords) >= 3) round(coords[, 3], 1) else NA_real_
+  out$data_utc <- as.POSIXct(out$time / 1000, origin = "1970-01-01", tz = "UTC")
+  out <- dplyr::filter(out, !is.na(lon), !is.na(lat), !is.na(mag))
+  out <- sf::st_zm(out)
+
+  dir.create(dirname(cache_rds), recursive = TRUE, showWarnings = FALSE)
+  saveRDS(out, cache_rds)
+  out
+}
+
+sismos_sf <- ler_sismos_usgs(url_usgs)
+
+limite_7d <- Sys.time() - as.difftime(7, units = "days")
+sismos_recentes <- dplyr::filter(sismos_sf, !is.na(data_utc), data_utc >= limite_7d)
+
+# 3. Fronteiras e cidades
+iberia <- rnaturalearth::ne_countries(scale = "medium", returnclass = "sf") |>
+  subset(admin %in% c("Portugal", "Spain")) |>
+  sf::st_crop(xmin = -10.5, xmax = -5.5, ymin = 36.5, ymax = 42.5)
+
+cidades <- data.frame(
+  nome    = c("Lisboa", "Porto", "Coimbra", "Braga", "Évora", "Faro", "Bragança"),
+  lon     = c(-9.14, -8.61, -8.43, -8.42, -7.91, -7.93, -6.76),
+  lat     = c(38.72, 41.15, 40.21, 41.55, 38.57, 37.02, 41.81),
+  nudge_y = c(0, 0, 0, 0, 0, 0.20, 0)
+) |>
+  sf::st_as_sf(coords = c("lon", "lat"), crs = 4326, remove = FALSE)
+```
+
+```{r mapa-estatico}
+p <- ggplot() +
+  geom_sf(data = iberia, fill = "white", color = "grey30", linewidth = 0.4)
+
+if (!is.null(falhas_cfg)) {
+  if (falhas_cfg$tem_tipo) {
+    n_tipos <- length(unique(falhas_cfg$dados$.tipo_falha))
+    pal_gg  <- grDevices::hcl.colors(max(3, n_tipos), palette = "Dark 3")[seq_len(n_tipos)]
+    if (falhas_cfg$e_poligono) {
+      p <- p +
+        geom_sf(data = falhas_cfg$dados, aes(fill = .tipo_falha, color = .tipo_falha),
+                linewidth = 0.45, alpha = 0.25) +
+        scale_fill_manual(values = pal_gg, name = "Tipo de falha") +
+        scale_color_manual(values = pal_gg, name = "Tipo de falha")
+    } else {
+      p <- p +
+        geom_sf(data = falhas_cfg$dados, aes(color = .tipo_falha),
+                linewidth = 0.55, alpha = 0.9) +
+        scale_color_manual(values = pal_gg, name = "Tipo de falha")
+    }
+  } else {
+    p <- p +
+      geom_sf(data = falhas_cfg$dados,
+              fill = if (falhas_cfg$e_poligono) "#636363" else NA,
+              color = "#111111", linewidth = 0.4,
+              alpha = if (falhas_cfg$e_poligono) 0.2 else 0.9)
+  }
+}
+
+p <- p +
+  geom_sf(data = sismos_sf, aes(size = mag), shape = 21, fill = "#e34a33",
+          color = "#4a0008", stroke = 0.25, alpha = 0.75) +
+  scale_size_continuous(range = c(1.0, 4.2), name = "Magnitude") +
+  geom_sf(data = cidades, shape = 21, fill = "white", color = "black", size = 2.0) +
+  geom_text_repel(
+    data = sf::st_drop_geometry(cidades),
+    aes(x = lon, y = lat + nudge_y, label = nome),
+    size = 3, fontface = "bold", min.segment.length = 0.2, box.padding = 0.25
+  ) +
+  coord_sf(xlim = c(-10.0, -6.0), ylim = c(36.7, 42.3), expand = FALSE, clip = "on") +
+  theme_minimal(base_size = 11) +
+  theme(
+    panel.background = element_rect(fill = "#b3d1ff", color = NA),
+    panel.grid.major = element_line(color = "white", linewidth = 0.2, linetype = "dashed"),
+    axis.title = element_blank(),
+    plot.margin = margin(8, 22, 8, 8)
+  ) +
+  labs(title = "Sismicidade em Portugal Continental (USGS)")
+
+ggsave("mapa_sismico_pt.pdf", plot = p, width = 8.5, height = 9, device = cairo_pdf)
+ggsave("mapa_sismico_pt.png", plot = p, width = 8.5, height = 9, dpi = 300)
+p
+```
+
+```{r mapa-leaflet}
+# Dados ILUSTRATIVOS: substituir por dados oficiais
+zonas_risco <- sf::st_as_sf(
+  data.frame(
+    zona = c("Zona 1 (Elevada, ilustrativa)", "Zona 2 (Moderada, ilustrativa)"),
+    classe = c(2, 1),
+    wkt = c(
+      "POLYGON((-9.6 36.8, -8.7 36.8, -8.9 39.4, -9.6 39.4, -9.6 36.8))",
+      "POLYGON((-8.7 39.4, -6.5 39.4, -6.5 42.1, -8.9 42.1, -8.7 39.4))"
+    )
+  ),
+  wkt = "wkt", crs = 4326
+)
+pal_risco <- colorFactor(c("#fee8c8", "#fdbb84"), domain = zonas_risco$classe)
+
+infra_critica <- data.frame(
+  nome = c("Hospital Central", "Barragem Sul", "Subestação Norte"),
+  tipo = c("Saúde", "Hídrica", "Energia"),
+  lon  = c(-9.15, -8.25, -8.55),
+  lat  = c(38.74, 37.85, 41.22)
+)
+
+outros_dados <- data.frame(
+  nome = c("Estação A", "Estação B"),
+  tipo = c("Sismógrafo", "GPS"),
+  lon  = c(-9.14, -8.61),
+  lat  = c(38.72, 41.15)
+)
+
+pal_prof <- colorBin(
+  palette  = c("#ff2a2a", "#c40000", "#7a0000", "#3b0000", "#0a0a0a"),
+  domain   = NULL,
+  bins     = c(-10, 15, 35, 70, 150, Inf),
+  right    = FALSE,
+  na.color = "#bdbdbd"
+)
+
+popup_sismo <- function(d) {
+  paste0(
+    "<b>Mag:</b> ", d$mag, "<br>",
+    "<b>Prof.:</b> ", d$depth, " km<br>",
+    "<b>Data (UTC):</b> ", format(d$data_utc, "%Y-%m-%d %H:%M", tz = "UTC")
+  )
+}
+
+m <- leaflet(options = leafletOptions(minZoom = 5, maxZoom = 12, preferCanvas = TRUE)) |>
+  htmlwidgets::onRender("function(el, x) { el.style.background = '#ffffff'; }") |>
+  addMapPane("pane_risco",     zIndex = 410) |>
+  addMapPane("pane_fronteira", zIndex = 420) |>
+  addMapPane("pane_falhas",    zIndex = 430) |>
+  addMapPane("pane_sismos",    zIndex = 440) |>
+  addMapPane("pane_recentes",  zIndex = 448) |>
+  addMapPane("pane_infra",     zIndex = 450) |>
+  addPolygons(
+    data = iberia, fillColor = "#ffffff", fillOpacity = 0.75,
+    color = "#333333", weight = 1.2, group = "Fronteiras",
+    options = pathOptions(pane = "pane_risco")
+  ) |>
+  addPolygons(
+    data = zonas_risco, fillColor = ~pal_risco(classe), fillOpacity = 0.35,
+    color = "#7f2704", weight = 0.8, popup = ~paste0("<b>", zona, "</b>"),
+    group = "Risco / Zonas", options = pathOptions(pane = "pane_fronteira")
+  )
+
+if (!is.null(falhas_cfg)) {
+  niveis <- sort(unique(falhas_cfg$dados$.tipo_falha))
+  pal_falhas <- colorFactor(
+    palette = grDevices::hcl.colors(max(3, length(niveis)), palette = "Dark 3")[seq_along(niveis)],
+    domain  = niveis
+  )
+  if (falhas_cfg$e_poligono) {
+    m <- m |> addPolygons(
+      data = falhas_cfg$dados, color = ~pal_falhas(.tipo_falha),
+      fillColor = ~pal_falhas(.tipo_falha), fillOpacity = 0.22,
+      weight = 1.8, opacity = 0.9, popup = ~paste0("<b>Tipo de falha:</b> ", .tipo_falha),
+      group = "Falhas", options = pathOptions(pane = "pane_falhas")
+    )
+  } else {
+    m <- m |> addPolylines(
+      data = falhas_cfg$dados, color = ~pal_falhas(.tipo_falha),
+      weight = 2.0, opacity = 0.9, popup = ~paste0("<b>Tipo de falha:</b> ", .tipo_falha),
+      group = "Falhas", options = pathOptions(pane = "pane_falhas")
+    )
+  }
+  m <- m |> addLegend(
+    position = "bottomleft", pal = pal_falhas, values = niveis,
+    title = "Tipo de falha", opacity = 0.9
+  )
+}
+
+m <- m |>
+  addCircleMarkers(
+    data = sismos_sf, radius = ~pmax(2.5, mag * 1.4),
+    fillColor = ~pal_prof(depth), fillOpacity = 0.9, color = "#ffffff", weight = 0.45,
+    popup = popup_sismo(sismos_sf),
+    group = "Sismos", options = pathOptions(pane = "pane_sismos")
+  )
+
+if (nrow(sismos_recentes) > 0) {
+  m <- m |> addCircleMarkers(
+    data = sismos_recentes, radius = ~pmax(5.5, mag * 2.0),
+    fillColor = "#ffea00", fillOpacity = 0.95, color = "#000000", weight = 1.6,
+    popup = paste0("<b>RECENTE (&lt; 7 dias)</b><br>", popup_sismo(sismos_recentes)),
+    group = "Sismos (< 7 dias)", options = pathOptions(pane = "pane_recentes")
+  )
+}
+
+m <- m |>
+  addCircleMarkers(
+    data = cidades, radius = 3.5,
+    fillColor = "#ffffff", fillOpacity = 1, color = "#000000", weight = 1.5,
+    label = ~nome, group = "Cidades", options = pathOptions(pane = "pane_infra")
+  ) |>
+  addCircleMarkers(
+    data = infra_critica, lng = ~lon, lat = ~lat, radius = 5.5,
+    fillColor = "#000000", fillOpacity = 0.9, color = "#fff7bc", weight = 1.2,
+    popup = ~paste0("<b>", nome, "</b> (", tipo, ", exemplo)"),
+    group = "Infraestrutura", options = pathOptions(pane = "pane_infra")
+  ) |>
+  addCircleMarkers(
+    data = outros_dados, lng = ~lon, lat = ~lat, radius = 5,
+    fillColor = "#222222", fillOpacity = 0.9, color = "#ffffff", weight = 1,
+    popup = ~paste0("<b>", nome, "</b> (", tipo, ", exemplo)"),
+    group = "Outros dados", options = pathOptions(pane = "pane_infra")
+  ) |>
+  addLegend(position = "bottomright", pal = pal_prof, values = sismos_sf$depth,
+            title = "Prof. (km)", opacity = 0.9) |>
+  addLayersControl(
+    overlayGroups = c(
+      "Risco / Zonas", "Fronteiras", "Falhas", "Falhas LNEG",
+      "Sismos", "Sismos (< 7 dias)",
+      "Cidades", "Infraestrutura", "Outros dados"
+    ),
+    options = layersControlOptions(collapsed = FALSE)
+  ) |>
+  hideGroup("Infraestrutura") |>
+  fitBounds(lng1 = -10.0, lat1 = 36.7, lng2 = -6.0, lat2 = 42.3)
+
+# Carta oficial do LNEG 1:500 000 (WMS). Se falhar, o mapa é gravado sem esta camada
+adicionar_lneg <- function(mapa) {
+  enderecos <- c(
+    "https://geoportal.lneg.pt/arcgis/services/CGP500k/MapServer/WMSServer",
+    "http://geoportal.lneg.pt/arcgis/services/CGP500k/MapServer/WMSServer"
+  )
+  for (wms in enderecos) {
+    res <- tryCatch({
+      cap <- xml2::read_xml(paste0(wms, "?service=WMS&request=GetCapabilities&version=1.3.0"))
+      xml2::xml_ns_strip(cap)
+      nos <- xml2::xml_find_all(cap, "//Layer[Name]")
+      camadas <- data.frame(
+        nome   = xml2::xml_text(xml2::xml_find_first(nos, "./Name")),
+        titulo = xml2::xml_text(xml2::xml_find_first(nos, "./Title"))
+      )
+      print(camadas)
+      sel <- camadas$nome[grepl("falha|tect|estrutur", camadas$titulo, ignore.case = TRUE)]
+      if (length(sel) == 0) stop("Nenhuma camada tectónica encontrada.")
+      mapa |>
+        addMapPane("pane_lneg", zIndex = 435) |>
+        addWMSTiles(
+          wms,
+          layers = paste(sel, collapse = ","),
+          options = WMSTileOptions(format = "image/png", transparent = TRUE, pane = "pane_lneg"),
+          attribution = "LNEG, Carta Geológica 1:500 000",
+          group = "Falhas LNEG"
+        )
+    }, error = function(e) {
+      message("Aviso WMS LNEG: ", conditionMessage(e))
+      NULL
+    })
+    if (!is.null(res)) return(res)
+  }
+  mapa
+}
+
+m <- adicionar_lneg(m)
+
+saveWidget(m, "index.html", selfcontained = TRUE)
+m
+```

@@ -10,6 +10,41 @@ knitr::opts_chunk$set(echo = TRUE)
 ```
 
 
+```{r carregar_falhas}
+library(sf)
+
+carregar_falhas_oficiais <- function(
+  gpkg_local = "dados/falhas_ativas.gpkg",
+  bbox_pt    = c(-11.5, 36.0, -5.5, 43.0)
+) {
+  wfs_url <- paste0(
+    "http://services.seismofaults.eu/geoserver/EDSF/wfs",
+    "?service=WFS&version=2.0.0&request=GetFeature",
+    "&typeName=EDSF:fault_sources&outputFormat=application/json"
+  )
+
+  sf_obj <- tryCatch(
+    {
+      x <- sf::st_read(wfs_url, quiet = TRUE)
+      sf::st_crop(
+        sf::st_transform(x, 4326),
+        xmin = bbox_pt[1], ymin = bbox_pt[2], xmax = bbox_pt[3], ymax = bbox_pt[4]
+      )
+    },
+    error = function(e) NULL
+  )
+
+  if ((is.null(sf_obj) || nrow(sf_obj) == 0) && file.exists(gpkg_local)) {
+    sf_obj <- sf::st_read(gpkg_local, quiet = TRUE)
+  }
+
+  if (is.null(sf_obj) || nrow(sf_obj) == 0) return(NULL)
+  preparar_falhas(sf_obj)
+}
+```
+
+
+
 
 ```{r}
 library(sf)
@@ -22,21 +57,16 @@ library(jsonlite)
 
 
 
-```{r}
-#if(!require(rnaturalearthhires)) install.packages("rnaturalearthhires")
-if(!require(sf)) install.packages("sf")
-if(!require(tidyverse)) install.packages("tidyverse")
-if(!require(ggplot2)) install.packages("ggplot2")
-if(!require(rnaturalearth)) install.packages("rnaturalearth")
-if(!require(rnaturalearthdata)) install.packages("rnaturalearthdata")
-if(!require(ggrepel)) install.packages("ggrepel")
-if(!require(jsonlite)) install.packages("jsonlite")
 
 
+```{r mapa-usgs, message=FALSE, warning=FALSE}
+library(sf)
+library(tidyverse)
+library(rnaturalearth)
+library(rnaturalearthdata)
+library(ggrepel)
 
-
-
-# 1. Sismos via API USGS (Portugal Continental + margem imediata)
+# 1. Sismos via API USGS (leitura direta com sf)
 url_usgs <- paste0(
   "https://earthquake.usgs.gov/fdsnws/event/1/query?format=geojson",
   "&starttime=1970-01-01",
@@ -45,40 +75,21 @@ url_usgs <- paste0(
   "&minmagnitude=1.5"
 )
 
-# eq_raw <- fromJSON(url_usgs)
-# sismos_df <- data.frame(
-#   lon   = eq_raw$features$geometry$coordinates[, 1],
-#   lat   = eq_raw$features$geometry$coordinates[, 2],
-#   depth = eq_raw$features$geometry$coordinates[, 3],
-#   mag   = eq_raw$features$properties$mag
-# )
-# sismos_df <- subset(sismos_df, !is.na(mag))
+sismos <- sf::st_read(url_usgs, quiet = TRUE)
+coords <- sf::st_coordinates(sismos)
+sismos$lon   <- coords[, 1]
+sismos$lat   <- coords[, 2]
+sismos$depth <- if (ncol(coords) >= 3) coords[, 3] else NA_real_
+sismos <- dplyr::filter(sismos, !is.na(lon), !is.na(lat), !is.na(mag))
 
-
-coords_list <- eq_raw$features$geometry$coordinates
-coords <- do.call(rbind, lapply(coords_list, function(x) {
-  x <- as.numeric(x)
-  length(x) <- 3
-  x
-}))
-
-sismos_df <- data.frame(
-  lon   = coords[, 1],
-  lat   = coords[, 2],
-  depth = coords[, 3],
-  mag   = eq_raw$features$properties$mag
-)
-sismos_df <- subset(sismos_df, !is.na(lon) & !is.na(lat) & !is.na(mag))
-
-sismos <- st_as_sf(sismos_df, coords = c("lon", "lat"), crs = 4326)
-
-# 2. Mapa base (sem ficheiros locais)
+# 2. Mapa base
 iberia <- ne_countries(scale = "large", returnclass = "sf") |>
   subset(admin %in% c("Portugal", "Spain"))
 
-# 3. Falhas geológicas (opcional: só se quiseres tentar OSM via Overpass)
-falhas <- NULL
-if (requireNamespace("osmdata", quietly = TRUE)) {
+# 3. Falhas (reaproveita falhas_sf se já existir; senão tenta OSM)
+falhas <- if (exists("falhas_sf") && !is.null(falhas_sf)) falhas_sf else NULL
+
+if (is.null(falhas) && requireNamespace("osmdata", quietly = TRUE)) {
   try({
     q <- osmdata::opq(bbox = c(-10.0, 36.7, -6.0, 42.3)) |>
       osmdata::add_osm_feature(key = "geological", value = "fault")
@@ -89,7 +100,7 @@ if (requireNamespace("osmdata", quietly = TRUE)) {
   }, silent = TRUE)
 }
 
-# 4. Cidades de referência
+# 4. Cidades
 cidades <- data.frame(
   nome = c("Lisboa", "Porto", "Coimbra", "Braga", "Évora", "Faro", "Bragança"),
   lon  = c(-9.14, -8.61, -8.43, -8.42, -7.91, -7.93, -6.76),
@@ -139,26 +150,26 @@ p <- p +
 ggsave("mapa_sismico_pt.pdf", plot = p, width = 7, height = 9, device = cairo_pdf)
 ```
 
-```{r}
+```{r mapa-ipma-falhas, message=FALSE, warning=FALSE}
 library(sf)
 library(ggplot2)
 library(rnaturalearth)
 library(rnaturalearthdata)
 library(ggrepel)
 
-# 1. Mapa base (Portugal e vizinhos para contexto)
 iberia <- ne_countries(scale = "large", returnclass = "sf") |>
   subset(admin %in% c("Portugal", "Spain"))
 
-# 2. Carregar falhas geológicas (ex.: shapefile do QAFI/LNEG)
-falhas <- st_read("falhas_portugal.shp") |>
-  st_transform(crs = 4326)
+falhas <- if (exists("falhas_sf") && !is.null(falhas_sf)) falhas_sf else NULL
 
-# 3. Carregar epicentros sísmicos (ex.: CSV do IPMA)
-sismos_df <- read.csv("sismos_ipma.csv")
-sismos <- st_as_sf(sismos_df, coords = c("lon", "lat"), crs = 4326)
+sismos_ipma <- if (file.exists("sismos_ipma.csv")) {
+  read.csv("sismos_ipma.csv") |>
+    st_as_sf(coords = c("lon", "lat"), crs = 4326)
+} else {
+  warning("sismos_ipma.csv não encontrado; a reutilizar 'sismos' do USGS.")
+  sismos
+}
 
-# 4. Cidades principais para referência
 cidades <- data.frame(
   nome = c("Lisboa", "Porto", "Coimbra", "Braga", "Évora", "Faro", "Bragança"),
   lon  = c(-9.14, -8.61, -8.43, -8.42, -7.91, -7.93, -6.76),
@@ -166,17 +177,16 @@ cidades <- data.frame(
 ) |>
   st_as_sf(coords = c("lon", "lat"), crs = 4326)
 
-# 5. Construção do gráfico
 p <- ggplot() +
-  # Fundo oceânico e massa terrestre
-  geom_sf(data = iberia, fill = "white", color = "grey30", linewidth = 0.4) +
-  
-  # Falhas geológicas
-  geom_sf(data = falhas, color = "black", linewidth = 0.35) +
-  
-  # Epicentros (ponto vermelho com contorno escuro e ligeira transparência)
+  geom_sf(data = iberia, fill = "white", color = "grey30", linewidth = 0.4)
+
+if (!is.null(falhas)) {
+  p <- p + geom_sf(data = falhas, color = "black", linewidth = 0.35)
+}
+
+p <- p +
   geom_sf(
-    data = sismos,
+    data = sismos_ipma,
     aes(size = mag),
     shape = 21,
     fill = "#e34a33",
@@ -185,8 +195,6 @@ p <- ggplot() +
     alpha = 0.75
   ) +
   scale_size_continuous(range = c(1.0, 4.5), name = "Magnitude") +
-  
-  # Cidades e rótulos sem sobreposição
   geom_sf(data = cidades, shape = 21, fill = "white", color = "black", size = 2.2) +
   geom_text_repel(
     data = cidades,
@@ -197,11 +205,7 @@ p <- ggplot() +
     min.segment.length = 0.2,
     box.padding = 0.3
   ) +
-  
-  # Recorte para Portugal Continental (WGS84)
   coord_sf(xlim = c(-10.0, -6.0), ylim = c(36.7, 42.3), expand = FALSE) +
-  
-  # Estilo visual (oceano azul claro)
   theme_minimal(base_size = 11) +
   theme(
     panel.background = element_rect(fill = "#b3d1ff", color = NA),
@@ -211,10 +215,20 @@ p <- ggplot() +
   ) +
   labs(title = "Sismicidade e Falhas Ativas em Portugal Continental")
 
-# Guardar com boa resolução para publicação / LaTeX
 ggsave("mapa_sismico_pt.pdf", plot = p, width = 7, height = 9, device = cairo_pdf)
 ggsave("mapa_sismico_pt.png", plot = p, width = 7, height = 9, dpi = 300)
 ```
+
+
+
+
+
+
+
+
+
+
+
 ```{r}
 library(sf)
 library(ggplot2)
@@ -488,453 +502,8 @@ p <- p +
 ggsave("1_mapa_sismico_pt.pdf", plot = p, width = 8.5, height = 9, device = cairo_pdf)
 ```
 
-```{r}
-# library(sf)
-# library(leaflet)
-# library(rnaturalearth)
-# library(rnaturalearthdata)
-# library(htmlwidgets)
-# 
-# # 1. Sismos (reutiliza `sismos_raw` do bloco anterior ou lê o GeoJSON)
-# url_usgs <- paste0(
-#   "https://earthquake.usgs.gov/fdsnws/event/1/query?format=geojson",
-#   "&starttime=1970-01-01",
-#   "&minlatitude=36.0&maxlatitude=43.0",
-#   "&minlongitude=-11.5&maxlongitude=-5.5",
-#   "&minmagnitude=1.5"
-# )
-# sismos_sf <- st_read(url_usgs, quiet = TRUE)
-# coords <- st_coordinates(sismos_sf)
-# sismos_sf$lon   <- coords[, 1]
-# sismos_sf$lat   <- coords[, 2]
-# sismos_sf$depth <- if (ncol(coords) >= 3) round(coords[, 3], 1) else NA_real_
-# 
-# # 2. Fronteiras (apenas contorno/terra em branco)
-# iberia <- ne_countries(scale = "medium", returnclass = "sf") |>
-#   subset(admin %in% c("Portugal", "Spain")) |>
-#   st_crop(xmin = -10.5, xmax = -5.5, ymin = 36.5, ymax = 42.5)
-# 
-# # 3. Camadas opcionais (falhas e outros dados, ex.: estações/zonas)
-# falhas_sf <- if (exists("falhas") && !is.null(falhas) && nrow(falhas) > 0) falhas else NULL
-# 
-# outros_dados <- data.frame(
-#   nome = c("Estação A", "Estação B"),
-#   tipo = c("Sismógrafo", "GPS"),
-#   lon  = c(-9.14, -8.61),
-#   lat  = c(38.72, 41.15)
-# ) |> st_as_sf(coords = c("lon", "lat"), crs = 4326)
-# 
-# cidades <- data.frame(
-#   nome = c("Lisboa", "Porto", "Coimbra", "Braga", "Évora", "Faro", "Bragança"),
-#   lon  = c(-9.14, -8.61, -8.43, -8.42, -7.91, -7.93, -6.76),
-#   lat  = c(38.72, 41.15, 40.21, 41.55, 38.57, 37.02, 41.81)
-# )
-# 
-# # 4. Paleta simples (sem azul de oceano)
-# pal_prof <- colorNumeric(
-#   palette = c("#e34a33", "#b30000", "#3f007d"),
-#   domain  = range(sismos_sf$depth, na.rm = TRUE)
-# )
-# 
-# # 5. Mapa interativo (sem tiles -> fundo branco liso)
-# m <- leaflet(options = leafletOptions(minZoom = 5, maxZoom = 12)) |>
-#   htmlwidgets::onRender("
-#     function(el, x) {
-#       el.style.background = '#ffffff';
-#     }
-#   ") |>
-#   addPolygons(
-#     data = iberia,
-#     fillColor = "#ffffff",
-#     fillOpacity = 1,
-#     color = "#333333",
-#     weight = 1.2,
-#     group = "Fronteiras"
-#   )
-# 
-# if (!is.null(falhas_sf)) {
-#   m <- m |> addPolylines(
-#     data = falhas_sf,
-#     color = "#111111",
-#     weight = 1.5,
-#     opacity = 0.85,
-#     group = "Falhas"
-#   )
-# }
-# 
-# m <- m |>
-#   addCircleMarkers(
-#     data = sismos_sf,
-#     lng = ~lon, lat = ~lat,
-#     radius = ~pmax(2.5, mag * 1.4),
-#     fillColor = ~pal_prof(depth),
-#     fillOpacity = 0.75,
-#     color = "#2b0000",
-#     weight = 0.6,
-#     popup = ~paste0(
-#       "<b>Mag:</b> ", mag, "<br>",
-#       "<b>Prof.:</b> ", depth, " km<br>",
-#       "<b>Data:</b> ", time
-#     ),
-#     group = "Sismos"
-#   ) |>
-#   addCircleMarkers(
-#     data = cidades,
-#     lng = ~lon, lat = ~lat,
-#     radius = 3.5,
-#     fillColor = "#ffffff",
-#     fillOpacity = 1,
-#     color = "#000000",
-#     weight = 1.5,
-#     label = ~nome,
-#     group = "Cidades"
-#   ) |>
-#   addCircleMarkers(
-#     data = outros_dados,
-#     radius = 5,
-#     shape = "triangle", # ignorado em circleMarkers; usar awesomeMarkers/svg se precisares de ícone
-#     fillColor = "#222222",
-#     fillOpacity = 0.9,
-#     color = "#ffffff",
-#     weight = 1,
-#     popup = ~paste0("<b>", nome, "</b> (", tipo, ")"),
-#     group = "Outros dados"
-#   ) |>
-#   addLegend(
-#     position = "bottomright",
-#     pal = pal_prof,
-#     values = sismos_sf$depth,
-#     title = "Prof. (km)",
-#     opacity = 0.9
-#   ) |>
-#   addLayersControl(
-#     overlayGroups = c("Fronteiras", "Falhas", "Sismos", "Cidades", "Outros dados"),
-#     options = layersControlOptions(collapsed = FALSE)
-#   ) |>
-#   fitBounds(lng1 = -10.0, lat1 = 36.7, lng2 = -6.0, lat2 = 42.3)
-# 
-# # Guardar HTML autónomo (para abrir no browser ou incorporar em relatório)
-# saveWidget(m, "mapa_sismico_interativo.html", selfcontained = TRUE)
-```
-```{r}
-# library(sf)
-# library(leaflet)
-# library(rnaturalearth)
-# library(rnaturalearthdata)
-# library(htmlwidgets)
-# 
-# # 1. Sismos (leitura direta do GeoJSON)
-# url_usgs <- paste0(
-#   "https://earthquake.usgs.gov/fdsnws/event/1/query?format=geojson",
-#   "&starttime=1970-01-01",
-#   "&minlatitude=36.0&maxlatitude=43.0",
-#   "&minlongitude=-11.5&maxlongitude=-5.5",
-#   "&minmagnitude=1.5"
-# )
-# sismos_sf <- st_read(url_usgs, quiet = TRUE)
-# coords <- st_coordinates(sismos_sf)
-# sismos_sf$lon   <- coords[, 1]
-# sismos_sf$lat   <- coords[, 2]
-# sismos_sf$depth <- if (ncol(coords) >= 3) round(coords[, 3], 1) else NA_real_
-# 
-# # 2. Fronteiras (apenas contorno/terra em branco)
-# iberia <- ne_countries(scale = "medium", returnclass = "sf") |>
-#   subset(admin %in% c("Portugal", "Spain")) |>
-#   st_crop(xmin = -10.5, xmax = -5.5, ymin = 36.5, ymax = 42.5)
-# 
-# # 3. Camadas opcionais (falhas e outros dados, ex.: estações/zonas)
-# falhas_sf <- if (exists("falhas") && !is.null(falhas) && nrow(falhas) > 0) falhas else NULL
-# 
-# outros_dados <- data.frame(
-#   nome = c("Estação A", "Estação B"),
-#   tipo = c("Sismógrafo", "GPS"),
-#   lon  = c(-9.14, -8.61),
-#   lat  = c(38.72, 41.15)
-# ) |> st_as_sf(coords = c("lon", "lat"), crs = 4326)
-# coords_outros <- st_coordinates(outros_dados)
-# 
-# cidades <- data.frame(
-#   nome = c("Lisboa", "Porto", "Coimbra", "Braga", "Évora", "Faro", "Bragança"),
-#   lon  = c(-9.14, -8.61, -8.43, -8.42, -7.91, -7.93, -6.76),
-#   lat  = c(38.72, 41.15, 40.21, 41.55, 38.57, 37.02, 41.81)
-# )
-# 
-# # 4. Paleta simples (sem azul de oceano)
-# pal_prof <- colorNumeric(
-#   palette = c("#e34a33", "#b30000", "#3f007d"),
-#   domain  = range(sismos_sf$depth, na.rm = TRUE)
-# )
-# 
-# # 5. Mapa interativo (sem tiles -> fundo branco liso)
-# m <- leaflet(options = leafletOptions(minZoom = 5, maxZoom = 12)) |>
-#   htmlwidgets::onRender("
-#     function(el, x) {
-#       el.style.background = '#ffffff';
-#     }
-#   ") |>
-#   addPolygons(
-#     data = iberia,
-#     fillColor = "#ffffff",
-#     fillOpacity = 1,
-#     color = "#333333",
-#     weight = 1.2,
-#     group = "Fronteiras"
-#   )
-# 
-# if (!is.null(falhas_sf)) {
-#   m <- m |> addPolylines(
-#     data = falhas_sf,
-#     color = "#111111",
-#     weight = 1.5,
-#     opacity = 0.85,
-#     group = "Falhas"
-#   )
-# }
-# 
-# m <- m |>
-#   
-#   addCircleMarkers(
-#     data = sismos_sf,
-#     lng = ~lon, lat = ~lat,
-#     radius = ~pmax(2.5, mag * 1.4),
-#     fillColor = ~pal_prof(depth),
-#     fillOpacity = 0.75,
-#     color = "#2b0000",
-#     weight = 0.6,
-#     popup = ~paste0(
-#       "<b>Mag:</b> ", mag, "<br>",
-#       "<b>Prof.:</b> ", depth, " km<br>",
-#       "<b>Data:</b> ", time
-#     ),
-#     group = "Sismos"
-#   ) |>
-#   addCircleMarkers(
-#     data = cidades,
-#     lng = ~lon, lat = ~lat,
-#     radius = 3.5,
-#     fillColor = "#ffffff",
-#     fillOpacity = 1,
-#     color = "#000000",
-#     weight = 1.5,
-#     label = ~nome,
-#     group = "Cidades"
-#   ) |>
-#   addCircleMarkers(
-#     lng = coords_outros[, 1],
-#     lat = coords_outros[, 2],
-#     radius = 5,
-#     fillColor = "#222222",
-#     fillOpacity = 0.9,
-#     color = "#ffffff",
-#     weight = 1,
-#     popup = paste0("<b>", outros_dados$nome, "</b> (", outros_dados$tipo, ")"),
-#     group = "Outros dados"
-#   ) |>
-#   addLegend(
-#     position = "bottomright",
-#     pal = pal_prof,
-#     values = sismos_sf$depth,
-#     title = "Prof. (km)",
-#     opacity = 0.9
-#   ) |>
-#   addLayersControl(
-#     overlayGroups = c("Fronteiras", "Falhas", "Sismos", "Cidades", "Outros dados"),
-#     options = layersControlOptions(collapsed = FALSE)
-#   ) |>
-#   fitBounds(lng1 = -10.0, lat1 = 36.7, lng2 = -6.0, lat2 = 42.3)
-# 
-# # Guardar HTML autónomo (para abrir no browser ou incorporar em relatório)
-# saveWidget(m, "index.html", selfcontained = TRUE)
-```
 
 
-```{r}
-# library(sf)
-# library(leaflet)
-# library(rnaturalearth)
-# library(rnaturalearthdata)
-# library(htmlwidgets)
-# 
-# # 1. Sismos (leitura direta do GeoJSON)
-# url_usgs <- paste0(
-#   "https://earthquake.usgs.gov/fdsnws/event/1/query?format=geojson",
-#   "&starttime=1970-01-01",
-#   "&minlatitude=36.0&maxlatitude=43.0",
-#   "&minlongitude=-11.5&maxlongitude=-5.5",
-#   "&minmagnitude=1.5"
-# )
-# sismos_sf <- st_read(url_usgs, quiet = TRUE)
-# coords <- st_coordinates(sismos_sf)
-# sismos_sf$lon   <- coords[, 1]
-# sismos_sf$lat   <- coords[, 2]
-# sismos_sf$depth <- if (ncol(coords) >= 3) round(coords[, 3], 1) else NA_real_
-# 
-# # 2. Fronteiras (apenas contorno/terra em branco)
-# iberia <- ne_countries(scale = "medium", returnclass = "sf") |>
-#   subset(admin %in% c("Portugal", "Spain")) |>
-#   st_crop(xmin = -10.5, xmax = -5.5, ymin = 36.5, ymax = 42.5)
-# 
-# # 3. Camadas de risco (exemplos reprodutíveis: zonamento e infraestrutura crítica)
-# zonas_risco <- st_as_sf(
-#   data.frame(
-#     zona = c("Zona 1 (Elevada)", "Zona 2 (Moderada)"),
-#     classe = c(2, 1),
-#     wkt = c(
-#       "POLYGON((-9.6 36.8, -8.7 36.8, -8.9 39.4, -9.6 39.4, -9.6 36.8))",
-#       "POLYGON((-8.7 39.4, -6.5 39.4, -6.5 42.1, -8.9 42.1, -8.7 39.4))"
-#     )
-#   ),
-#   wkt = "wkt",
-#   crs = 4326
-# )
-# pal_risco <- colorFactor(c("#fee8c8", "#fdbb84"), domain = zonas_risco$classe)
-# 
-# infra_critica <- data.frame(
-#   nome = c("Hospital Central", "Barragem Sul", "Subestação Norte"),
-#   tipo = c("Saúde", "Hídrica", "Energia"),
-#   lon  = c(-9.15, -8.25, -8.55),
-#   lat  = c(38.74, 37.85, 41.22)
-# ) |> st_as_sf(coords = c("lon", "lat"), crs = 4326)
-# coords_infra <- st_coordinates(infra_critica)
-# 
-# # 4. Camadas opcionais (falhas e outros dados)
-# falhas_sf <- if (exists("falhas") && !is.null(falhas) && nrow(falhas) > 0) falhas else NULL
-# 
-# outros_dados <- data.frame(
-#   nome = c("Estação A", "Estação B"),
-#   tipo = c("Sismógrafo", "GPS"),
-#   lon  = c(-9.14, -8.61),
-#   lat  = c(38.72, 41.15)
-# ) |> st_as_sf(coords = c("lon", "lat"), crs = 4326)
-# coords_outros <- st_coordinates(outros_dados)
-# 
-# cidades <- data.frame(
-#   nome = c("Lisboa", "Porto", "Coimbra", "Braga", "Évora", "Faro", "Bragança"),
-#   lon  = c(-9.14, -8.61, -8.43, -8.42, -7.91, -7.93, -6.76),
-#   lat  = c(38.72, 41.15, 40.21, 41.55, 38.57, 37.02, 41.81)
-# )
-# 
-# # 5. Paleta de profundidade (sem azul de oceano)
-# pal_prof <- colorNumeric(
-#   palette = c("#e34a33", "#b30000", "#3f007d"),
-#   domain  = range(sismos_sf$depth, na.rm = TRUE)
-# )
-# 
-# # 6. Mapa interativo (panes antes das camadas que os usam)
-# m <- leaflet(options = leafletOptions(minZoom = 5, maxZoom = 12)) |>
-#   htmlwidgets::onRender("
-#     function(el, x) {
-#       el.style.background = '#ffffff';
-#     }
-#   ") |>
-#   addMapPane("pane_risco",    zIndex = 410) |>
-#   addMapPane("pane_fronteira", zIndex = 420) |>
-#   addMapPane("pane_falhas",    zIndex = 430) |>
-#   addMapPane("pane_sismos",    zIndex = 440) |>
-#   addMapPane("pane_infra",     zIndex = 450) |>
-#   addPolygons(
-#     data = zonas_risco,
-#     fillColor = ~pal_risco(classe),
-#     fillOpacity = 0.35,
-#     color = "#7f2704",
-#     weight = 0.8,
-#     popup = ~paste0("<b>", zona, "</b>"),
-#     group = "Risco / Zonas",
-#     options = pathOptions(pane = "pane_risco")
-#   ) |>
-#   addPolygons(
-#     data = iberia,
-#     fillColor = "#ffffff",
-#     fillOpacity = 0.75,
-#     color = "#333333",
-#     weight = 1.2,
-#     group = "Fronteiras",
-#     options = pathOptions(pane = "pane_fronteira")
-#   )
-# 
-# if (!is.null(falhas_sf)) {
-#   m <- m |> addPolylines(
-#     data = falhas_sf,
-#     color = "#111111",
-#     weight = 1.5,
-#     opacity = 0.85,
-#     group = "Falhas",
-#     options = pathOptions(pane = "pane_falhas")
-#   )
-# }
-# 
-# m <- m |>
-#   addCircleMarkers(
-#     data = sismos_sf,
-#     lng = ~lon, lat = ~lat,
-#     radius = ~pmax(2.5, mag * 1.4),
-#     fillColor = ~pal_prof(depth),
-#     fillOpacity = 0.9,
-#     color = "#2b0000",
-#     weight = 0.6,
-#     popup = ~paste0(
-#       "<b>Mag:</b> ", mag, "<br>",
-#       "<b>Prof.:</b> ", depth, " km<br>",
-#       "<b>Data:</b> ", time
-#     ),
-#     group = "Sismos",
-#     options = pathOptions(pane = "pane_sismos")
-#   ) |>
-#   addCircleMarkers(
-#     data = cidades,
-#     lng = ~lon, lat = ~lat,
-#     radius = 3.5,
-#     fillColor = "#ffffff",
-#     fillOpacity = 1,
-#     color = "#000000",
-#     weight = 1.5,
-#     label = ~nome,
-#     group = "Cidades",
-#     options = pathOptions(pane = "pane_infra")
-#   ) |>
-#   addCircleMarkers(
-#     lng = coords_infra[, 1],
-#     lat = coords_infra[, 2],
-#     radius = 5.5,
-#     fillColor = "#000000",
-#     fillOpacity = 0.9,
-#     color = "#fff7bc",
-#     weight = 1.2,
-#     popup = paste0("<b>", infra_critica$nome, "</b> (", infra_critica$tipo, ")"),
-#     group = "Infraestrutura",
-#     options = pathOptions(pane = "pane_infra")
-#   ) |>
-#   addCircleMarkers(
-#     lng = coords_outros[, 1],
-#     lat = coords_outros[, 2],
-#     radius = 5,
-#     fillColor = "#222222",
-#     fillOpacity = 0.9,
-#     color = "#ffffff",
-#     weight = 1,
-#     popup = paste0("<b>", outros_dados$nome, "</b> (", outros_dados$tipo, ")"),
-#     group = "Outros dados",
-#     options = pathOptions(pane = "pane_infra")
-#   ) |>
-#   addLegend(
-#     position = "bottomright",
-#     pal = pal_prof,
-#     values = sismos_sf$depth,
-#     title = "Prof. (km)",
-#     opacity = 0.75
-#   ) |>
-#   addLayersControl(
-#     overlayGroups = c(
-#       "Risco / Zonas", "Fronteiras", "Falhas",
-#       "Sismos", "Cidades", "Infraestrutura", "Outros dados"
-#     ),
-#     options = layersControlOptions(collapsed = FALSE)
-#   ) |>
-#   hideGroup("Infraestrutura") |>
-#   fitBounds(lng1 = -10.0, lat1 = 36.7, lng2 = -6.0, lat2 = 42.3)
-# 
-# saveWidget(m, "index.html", selfcontained = TRUE)
-```
 
 ```{r}
 library(sf)
@@ -2176,406 +1745,6 @@ saveWidget(m, "index.html", selfcontained = TRUE)
 ```
 
 
-```{r}
-# library(sf)
-# library(dplyr)
-# library(leaflet)
-# library(rnaturalearth)
-# library(rnaturalearthdata)
-# library(htmlwidgets)
-# 
-# # --- Funções auxiliares ---
-# preparar_falhas <- function(sf_obj) {
-#   if (is.null(sf_obj) || nrow(sf_obj) == 0) return(NULL)
-# 
-#   pick_col <- function(df, candidatos, default = "N/D") {
-#     hit <- candidatos[candidatos %in% names(df)]
-#     if (length(hit) > 0) as.character(df[[hit[1]]]) else rep(default, nrow(df))
-#   }
-# 
-#   sf_obj |>
-#     st_make_valid() |>
-#     st_zm(drop = TRUE, what = "ZM") |>
-#     st_transform(4326) |>
-#     mutate(
-#       nome_falha = pick_col(., c("name", "NAME", "nome", "fault_name", "FA_NAME")),
-#       cinematica = pick_col(., c("slip_type", "type", "kinematic", "tipo", "SLIP_TYPE")),
-#       mergulho   = pick_col(., c("dip", "dip_deg", "mergulho", "DIP")),
-#       slip_rate  = pick_col(., c("slip_rate", "sr_mm_yr", "slip", "SLIP_RATE")),
-#       fonte      = pick_col(., c("source", "dataset", "origem", "SOURCE")),
-#       popup_falha = paste0(
-#         "<b>Falha:</b> ", nome_falha, "<br>",
-#         "<b>Cinemática:</b> ", cinematica, "<br>",
-#         "<b>Mergulho:</b> ", mergulho, "<br>",
-#         "<b>Taxa slip:</b> ", slip_rate, "<br>",
-#         "<b>Fonte:</b> ", fonte
-#       )
-#     )
-# }
-# 
-# num_or_na <- function(df, col) {
-#   if (col %in% names(df)) suppressWarnings(as.numeric(df[[col]])) else rep(NA_real_, nrow(df))
-# }
-# 
-# decluster_gk <- function(df) {
-#   if (nrow(df) == 0) return(df)
-#   ord <- order(df$mag_num, decreasing = TRUE, na.last = TRUE)
-#   df_ord <- df[ord, ]
-#   t_sec <- as.numeric(df_ord$data_utc)
-#   coords_m <- st_coordinates(st_transform(df_ord, 3763))
-# 
-#   n <- nrow(df_ord)
-#   classe_seq <- rep("Principal / Isolado", n)
-#   suprimido <- rep(FALSE, n)
-# 
-#   for (i in seq_len(n)) {
-#     if (suprimido[i]) next
-#     m_i <- df_ord$mag_num[i]
-#     if (is.na(m_i)) next
-# 
-#     r_km <- 10^(0.1238 * m_i + 0.983)
-#     dt_s <- if (m_i >= 6.5) {
-#       10^(0.032 * m_i + 2.7389) * 86400
-#     } else {
-#       10^(0.5409 * m_i - 0.547) * 86400
-#     }
-# 
-#     dist_km <- sqrt((coords_m[, 1] - coords_m[i, 1])^2 + (coords_m[, 2] - coords_m[i, 2])^2) / 1000
-#     dt_diff <- t_sec - t_sec[i]
-# 
-#     idx_sec <- which(seq_len(n) != i & !suprimido & dist_km <= r_km & abs(dt_diff) <= dt_s)
-#     if (length(idx_sec) > 0) {
-#       classe_seq[idx_sec] <- ifelse(dt_diff[idx_sec] >= 0, "Réplica / Enxame", "Precursor")
-#       suprimido[idx_sec] <- TRUE
-#     }
-#   }
-# 
-#   df_ord$classe_seq <- classe_seq
-#   df_ord$e_principal <- !suprimido
-#   df_ord
-# }
-# 
-# # 1. Sismos (leitura direta do GeoJSON)
-# url_usgs <- paste0(
-#   "https://earthquake.usgs.gov/fdsnws/event/1/query?format=geojson",
-#   "&starttime=1970-01-01",
-#   "&minlatitude=36.0&maxlatitude=43.0",
-#   "&minlongitude=-11.5&maxlongitude=-5.5",
-#   "&minmagnitude=1.5"
-# )
-# sismos_sf <- st_read(url_usgs, quiet = TRUE)
-# coords <- st_coordinates(sismos_sf)
-# sismos_sf$lon   <- coords[, 1]
-# sismos_sf$lat   <- coords[, 2]
-# sismos_sf$depth <- if (ncol(coords) >= 3) round(coords[, 3], 1) else NA_real_
-# 
-# sismos_sf$data_utc <- as.POSIXct(sismos_sf$time / 1000, origin = "1970-01-01", tz = "UTC")
-# sismos_sf$mag_num  <- suppressWarnings(as.numeric(sismos_sf$mag))
-# sismos_sf$rms_num  <- num_or_na(sismos_sf, "rms")
-# sismos_sf$gap_num  <- num_or_na(sismos_sf, "gap")
-# 
-# # Qualidade + declustering (Gardner-Knopoff)
-# sismos_qual <- subset(
-#   sismos_sf,
-#   !is.na(mag_num) & mag_num >= 1.5 &
-#     (is.na(rms_num) | rms_num <= 1.5) &
-#     (is.na(gap_num) | gap_num <= 270)
-# )
-# sismos_declust    <- decluster_gk(sismos_qual)
-# sismos_principais <- subset(sismos_declust, e_principal)
-# 
-# # Filtros temporais
-# agora_utc       <- as.POSIXct(Sys.time(), tz = "UTC")
-# limite_7d       <- agora_utc - as.difftime(7, units = "days")
-# limite_1a       <- agora_utc - as.difftime(365.25, units = "days")
-# limite_5a       <- agora_utc - as.difftime(5 * 365.25, units = "days")
-# 
-# sismos_recentes <- subset(sismos_sf, !is.na(data_utc) & data_utc >= limite_7d)
-# sismos_1a       <- subset(sismos_sf, !is.na(data_utc) & data_utc >= limite_1a)
-# sismos_5a_menos <- subset(sismos_sf, !is.na(data_utc) & data_utc >= limite_5a)
-# 
-# # 2. Fronteiras (apenas contorno/terra em branco)
-# iberia <- ne_countries(scale = "medium", returnclass = "sf") |>
-#   subset(admin %in% c("Portugal", "Spain")) |>
-#   st_crop(xmin = -10.5, xmax = -5.5, ymin = 36.5, ymax = 42.5)
-# 
-# # 3. Camadas de risco (exemplos reprodutíveis: zonamento e infraestrutura crítica)
-# zonas_risco <- st_as_sf(
-#   data.frame(
-#     zona = c("Zona 1 (Elevada)", "Zona 2 (Moderada)"),
-#     classe = c(2, 1),
-#     wkt = c(
-#       "POLYGON((-9.6 36.8, -8.7 36.8, -8.9 39.4, -9.6 39.4, -9.6 36.8))",
-#       "POLYGON((-8.7 39.4, -6.5 39.4, -6.5 42.1, -8.9 42.1, -8.7 39.4))"
-#     )
-#   ),
-#   wkt = "wkt",
-#   crs = 4326
-# )
-# pal_risco <- colorFactor(c("#fee8c8", "#fdbb84"), domain = zonas_risco$classe)
-# 
-# infra_critica <- data.frame(
-#   nome = c("Hospital Central", "Barragem Sul", "Subestação Norte"),
-#   tipo = c("Saúde", "Hídrica", "Energia"),
-#   lon  = c(-9.15, -8.25, -8.55),
-#   lat  = c(38.74, 37.85, 41.22)
-# ) |> st_as_sf(coords = c("lon", "lat"), crs = 4326)
-# coords_infra <- st_coordinates(infra_critica)
-# 
-# # 4. Camadas opcionais (falhas normalizadas e outros dados)
-# ficheiro_falhas <- "dados/falhas_ativas.gpkg"
-# falhas_raw <- if (file.exists(ficheiro_falhas)) {
-#   st_read(ficheiro_falhas, quiet = TRUE)
-# } else if (exists("falhas")) {
-#   falhas
-# } else {
-#   NULL
-# }
-# falhas_sf <- preparar_falhas(falhas_raw)
-# 
-# outros_dados <- data.frame(
-#   nome = c("Estação A", "Estação B"),
-#   tipo = c("Sismógrafo", "GPS"),
-#   lon  = c(-9.14, -8.61),
-#   lat  = c(38.72, 41.15)
-# ) |> st_as_sf(coords = c("lon", "lat"), crs = 4326)
-# coords_outros <- st_coordinates(outros_dados)
-# 
-# cidades <- data.frame(
-#   nome = c("Lisboa", "Porto", "Coimbra", "Braga", "Évora", "Faro", "Bragança"),
-#   lon  = c(-9.14, -8.61, -8.43, -8.42, -7.91, -7.93, -6.76),
-#   lat  = c(38.72, 41.15, 40.21, 41.55, 38.57, 37.02, 41.81)
-# )
-# 
-# # 5. Paleta discreta: vermelho (superficial) -> preto (profundo)
-# bins_prof <- c(0, 15, 35, 70, 150, Inf)
-# pal_prof <- colorBin(
-#   palette  = c("#ff2a2a", "#c40000", "#7a0000", "#3b0000", "#0a0a0a"),
-#   bins     = bins_prof,
-#   right    = FALSE,
-#   na.color = "#bdbdbd"
-# )
-# 
-# # 6. Mapa interativo (canvas para densidade + panes antes das camadas)
-# m <- leaflet(
-#   options = leafletOptions(
-#     minZoom = 5,
-#     maxZoom = 12,
-#     preferCanvas = TRUE
-#   )
-# ) |>
-#   htmlwidgets::onRender("
-#     function(el, x) {
-#       el.style.background = '#ffffff';
-#     }
-#   ") |>
-#   addMapPane("pane_risco",      zIndex = 410) |>
-#   addMapPane("pane_fronteira",  zIndex = 420) |>
-#   addMapPane("pane_falhas",     zIndex = 430) |>
-#   addMapPane("pane_sismos",     zIndex = 440) |>
-#   addMapPane("pane_5a",         zIndex = 442) |>
-#   addMapPane("pane_1a",         zIndex = 445) |>
-#   addMapPane("pane_declust",    zIndex = 446) |>
-#   addMapPane("pane_recentes",   zIndex = 448) |>
-#   addMapPane("pane_infra",      zIndex = 450) |>
-#   addPolygons(
-#     data = zonas_risco,
-#     fillColor = ~pal_risco(classe),
-#     fillOpacity = 0.35,
-#     color = "#7f2704",
-#     weight = 0.8,
-#     popup = ~paste0("<b>", zona, "</b>"),
-#     group = "Risco / Zonas",
-#     options = pathOptions(pane = "pane_risco")
-#   ) |>
-#   addPolygons(
-#     data = iberia,
-#     fillColor = "#ffffff",
-#     fillOpacity = 0.75,
-#     color = "#333333",
-#     weight = 1.2,
-#     group = "Fronteiras",
-#     options = pathOptions(pane = "pane_fronteira")
-#   )
-# 
-# if (!is.null(falhas_sf)) {
-#   m <- m |> addPolylines(
-#     data = falhas_sf,
-#     color = "#111111",
-#     weight = 1.5,
-#     opacity = 0.85,
-#     popup = ~popup_falha,
-#     group = "Falhas",
-#     options = pathOptions(pane = "pane_falhas")
-#   )
-# }
-# 
-# m <- m |>
-#   addCircleMarkers(
-#     data = sismos_sf,
-#     lng = ~lon, lat = ~lat,
-#     radius = ~pmax(1.8, mag * 1.1),
-#     fillColor = ~pal_prof(depth),
-#     fillOpacity = 0.4,
-#     stroke = FALSE,
-#     popup = ~paste0(
-#       "<b>Mag:</b> ", mag, "<br>",
-#       "<b>Prof.:</b> ", depth, " km<br>",
-#       "<b>Data (UTC):</b> ", format(data_utc, "%Y-%m-%d %H:%M")
-#     ),
-#     group = "Sismos",
-#     options = pathOptions(pane = "pane_sismos")
-#   )
-# 
-# if (nrow(sismos_principais) > 0) {
-#   m <- m |>
-#     addCircleMarkers(
-#       data = sismos_principais,
-#       lng = ~lon, lat = ~lat,
-#       radius = ~pmax(3.5, mag_num * 1.5),
-#       fillColor = "#1f78b4",
-#       fillOpacity = 0.8,
-#       color = "#ffffff",
-#       weight = 0.8,
-#       popup = ~paste0(
-#         "<b>PRINCIPAL (declustering)</b><br>",
-#         "<b>Mag:</b> ", mag_num, "<br>",
-#         "<b>Prof.:</b> ", depth, " km<br>",
-#         "<b>Data (UTC):</b> ", format(data_utc, "%Y-%m-%d %H:%M")
-#       ),
-#       group = "Sismos (declustering)",
-#       options = pathOptions(pane = "pane_declust")
-#     )
-# }
-# 
-# if (nrow(sismos_5a_menos) > 0) {
-#   m <- m |>
-#     addCircleMarkers(
-#       data = sismos_5a_menos,
-#       lng = ~lon, lat = ~lat,
-#       radius = ~pmax(2.5, mag * 1.2),
-#       fillColor = "#222222",
-#       fillOpacity = 0.55,
-#       color = "#ffffff",
-#       weight = 0.4,
-#       popup = ~paste0(
-#         "<b>RECENTE (&lt; 5 anos)</b><br>",
-#         "<b>Mag:</b> ", mag, "<br>",
-#         "<b>Prof.:</b> ", depth, " km<br>",
-#         "<b>Data (UTC):</b> ", format(data_utc, "%Y-%m-%d %H:%M")
-#       ),
-#       group = "Sismos (< 5 anos)",
-#       options = pathOptions(pane = "pane_5a")
-#     )
-# }
-# 
-# if (nrow(sismos_1a) > 0) {
-#   m <- m |>
-#     addCircleMarkers(
-#       data = sismos_1a,
-#       lng = ~lon, lat = ~lat,
-#       radius = ~pmax(4.0, mag * 1.6),
-#       fillColor = "#ff7f00",
-#       fillOpacity = 0.85,
-#       color = "#000000",
-#       weight = 0.9,
-#       popup = ~paste0(
-#         "<b>RECENTE (&lt; 1 ano)</b><br>",
-#         "<b>Mag:</b> ", mag, "<br>",
-#         "<b>Prof.:</b> ", depth, " km<br>",
-#         "<b>Data (UTC):</b> ", format(data_utc, "%Y-%m-%d %H:%M")
-#       ),
-#       group = "Sismos (< 1 ano)",
-#       options = pathOptions(pane = "pane_1a")
-#     )
-# }
-# 
-# if (nrow(sismos_recentes) > 0) {
-#   m <- m |>
-#     addCircleMarkers(
-#       data = sismos_recentes,
-#       lng = ~lon, lat = ~lat,
-#       radius = ~pmax(5.5, mag * 2.0),
-#       fillColor = "#ffea00",
-#       fillOpacity = 0.75,
-#       color = "#000000",
-#       weight = 1.6,
-#       popup = ~paste0(
-#         "<b>RECENTE (&lt; 7 dias)</b><br>",
-#         "<b>Mag:</b> ", mag, "<br>",
-#         "<b>Prof.:</b> ", depth, " km<br>",
-#         "<b>Data (UTC):</b> ", format(data_utc, "%Y-%m-%d %H:%M")
-#       ),
-#       group = "Sismos (< 7 dias)",
-#       options = pathOptions(pane = "pane_recentes")
-#     )
-# }
-# 
-# m <- m |>
-#   addCircleMarkers(
-#     data = cidades,
-#     lng = ~lon, lat = ~lat,
-#     radius = 3.5,
-#     fillColor = "#ffffff",
-#     fillOpacity = 1,
-#     color = "#000000",
-#     weight = 1.5,
-#     label = ~nome,
-#     group = "Cidades",
-#     options = pathOptions(pane = "pane_infra")
-#   ) |>
-#   addCircleMarkers(
-#     lng = coords_infra[, 1],
-#     lat = coords_infra[, 2],
-#     radius = 5.5,
-#     fillColor = "#000000",
-#     fillOpacity = 0.9,
-#     color = "#fff7bc",
-#     weight = 1.2,
-#     popup = paste0("<b>", infra_critica$nome, "</b> (", infra_critica$tipo, ")"),
-#     group = "Infraestrutura",
-#     options = pathOptions(pane = "pane_infra")
-#   ) |>
-#   addCircleMarkers(
-#     lng = coords_outros[, 1],
-#     lat = coords_outros[, 2],
-#     radius = 5,
-#     fillColor = "#222222",
-#     fillOpacity = 0.75,
-#     color = "#ffffff",
-#     weight = 1,
-#     popup = paste0("<b>", outros_dados$nome, "</b> (", outros_dados$tipo, ")"),
-#     group = "Outros dados",
-#     options = pathOptions(pane = "pane_infra")
-#   ) |>
-#   addLegend(
-#     position = "bottomright",
-#     pal = pal_prof,
-#     values = sismos_sf$depth,
-#     title = "Prof. (km)",
-#     opacity = 0.9
-#   ) |>
-#   addLegend(
-#     position = "bottomleft",
-#     colors = c("#ffea00", "#ff7f00", "#222222", "#1f78b4"),
-#     labels = c("Sismos (< 7 dias)", "Sismos (< 1 ano)", "Sismos (< 5 anos)", "Principais (declustering)"),
-#     title = "Camadas / Janela",
-#     opacity = 0.9
-#   ) |>
-#   addLayersControl(
-#     overlayGroups = c(
-#       "Risco / Zonas", "Fronteiras", "Falhas",
-#       "Sismos", "Sismos (declustering)",
-#       "Sismos (< 5 anos)", "Sismos (< 1 ano)", "Sismos (< 7 dias)",
-#       "Cidades", "Infraestrutura", "Outros dados"
-#     ),
-#     options = layersControlOptions(collapsed = FALSE)
-#   ) |>
-#   hideGroup(c("Infraestrutura", "Sismos (declustering)", "Sismos (< 5 anos)", "Sismos (< 1 ano)")) |>
-#   fitBounds(lng1 = -10.0, lat1 = 36.7, lng2 = -6.0, lat2 = 42.3)
-# 
-# saveWidget(m, "index.html", selfcontained = TRUE)
-```
 
 ```{r}
 library(sf)
@@ -2804,60 +1973,6 @@ m <- m |>
   ) |>
   hideGroup("Infraestrutura") |>
   fitBounds(lng1 = -10.0, lat1 = 36.7, lng2 = -6.0, lat2 = 42.3) |>
-  # htmlwidgets::onRender(sprintf("
-  #   function(el, x) {
-  #     el.style.background = '#ffffff';
-  #     var map = this;
-  #     var anos = %s;
-  #     var anoMax = %d;
-  # 
-  #     var ctrl = L.control({position: 'bottomleft'});
-  #     ctrl.onAdd = function() {
-  #       var div = L.DomUtil.create('div', 'info legend');
-  #       div.style.background = 'rgba(255,255,255,0.92)';
-  #       div.style.padding = '8px 10px';
-  #       div.style.border = '1px solid #ccc';
-  #       div.style.borderRadius = '4px';
-  #       div.style.fontSize = '12px';
-  #       div.innerHTML =
-  #         '<div style=\"font-weight:600;margin-bottom:4px;\">Ano do sismo</div>' +
-  #         '<label style=\"display:flex;align-items:center;gap:6px;margin-bottom:4px;\">' +
-  #           '<input id=\"chk_todos_anos\" type=\"checkbox\" checked> Todos (1943–' + anoMax + ')' +
-  #         '</label>' +
-  #         '<div style=\"display:flex;align-items:center;gap:6px;\">' +
-  #           '<input id=\"rng_ano\" type=\"range\" min=\"1943\" max=\"' + anoMax + '\" value=\"' + anoMax + '\" disabled style=\"width:120px;\">' +
-  #           '<span id=\"lbl_ano\" style=\"min-width:36px;font-variant-numeric:tabular-nums;\">' + anoMax + '</span>' +
-  #         '</div>';
-  #       L.DomEvent.disableClickPropagation(div);
-  #       return div;
-  #     };
-  #     ctrl.addTo(map);
-  # 
-  #     function aplicarFiltro() {
-  #       var todos = document.getElementById('chk_todos_anos').checked;
-  #       var alvo  = parseInt(document.getElementById('rng_ano').value, 10);
-  #       document.getElementById('rng_ano').disabled = todos;
-  #       document.getElementById('lbl_ano').textContent = todos ? 'Todos' : alvo;
-  # 
-  #       map.eachLayer(function(layer) {
-  #         if (layer && typeof layer.setStyle === 'function' && layer.options && layer.options.layerId) {
-  #           var id = layer.options.layerId;
-  #           if (id.indexOf('s_') === 0) {
-  #             var idx = parseInt(id.slice(2), 10) - 1;
-  #             var visivel = todos || (anos[idx] === alvo);
-  #             layer.setStyle({
-  #               opacity: visivel ? 0.25 : 0,
-  #               fillOpacity: visivel ? 0.45 : 0
-  #             });
-  #           }
-  #         }
-  #       });
-  #     }
-  # 
-  #     document.getElementById('chk_todos_anos').addEventListener('change', aplicarFiltro);
-  #     document.getElementById('rng_ano').addEventListener('input', aplicarFiltro);
-  #   }
-  # ", anos_json, ano_atual))
   
   
   htmlwidgets::onRender(sprintf("
