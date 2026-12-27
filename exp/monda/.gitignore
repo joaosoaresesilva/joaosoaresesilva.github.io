@@ -8,6 +8,7 @@
 
 # Permitir apenas os ficheiros pretendidos
 !dashboard_monda.html
+!dashboard_precipitacao.html
 !blc.html
 !plv.html
 !sak.html
