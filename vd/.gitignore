@@ -1,0 +1,17 @@
+# Ignorar tudo por defeito dentro de vd/
+*
+!.gitignore
+
+# Permitir descer até às pastas-alvo
+!dashboard/
+!dashboard/dados/
+!dashboard/R/
+# Permitir apenas os ficheiros pretendidos
+!dashboard.html
+#!dashboard_.html
+!dashboard/*.Rmd
+#!dashboard/dados/**
+
+# Excluir artefactos comuns do R/knitr
+*_files/
+*_cache/
