@@ -353,7 +353,7 @@ int(ggplot(cap, aes(mes, value, color = name)) + geom_line() + geom_point() +
       labs(x = NULL, y = "€/MWh", color = NULL))
 ```
 
-(Seguindo o exemplo de Eng.º António Vidigal)
+(Texto)
 =====================================
 
 Column
@@ -438,8 +438,8 @@ texto <- c(
   if (is.finite(de_saldo)) sprintf("Até %s, a Alemanha foi, no ano, %s líquida de eletricidade.",
           format(ate_de, "%d/%m"), se(de_saldo < 0, "exportadora", "importadora")),
   if (is.finite(manual$carga_prevista)) sprintf(" Em Portugal o consumo vai atingir os %s MW.", f(manual$carga_prevista))
-    else sprintf("Em Portugal o consumo chegou aos %s MW (até às %s).", f(maximo(hj$carga)), ate),
-  sprintf(" O preço médio da eletricidade em Portugal %s hoje para os %s €/MWh. Era ontem de %s €/MWh.",
+    else sprintf("Em Portugal o consumo foi de %s MW (até às %s).", f(maximo(hj$carga)), ate),
+  sprintf("O preço médio da eletricidade em Portugal %s hoje para os %s €/MWh. Era ontem de %s €/MWh.",
           se(pt_h > pt_o, "subiu", "desceu"), f(pt_h), f(pt_o)),
   if (is.finite(manual$gas)) sprintf(" O preço do gás é %s €/MWh.", f(manual$gas)),
   sprintf("🇪🇸 Em Espanha %sa potência nuclear máxima de hoje é de %s MW.",
@@ -448,7 +448,7 @@ texto <- c(
           f(maximo(p15$preco)),
           if (is.finite(ccgt)) sprintf(", %s ao custo estimado da produção a gás natural (cerca de %s €/MWh).",
                                        se(max(p15$preco) < ccgt, "inferior", "superior"), f(ccgt)) else "."),
-  sprintf("☀O menor preço hoje em Portugal é de %s €/MWh.", f(min(p15$preco))),
+  sprintf("O menor preço hoje em Portugal é de %s €/MWh.", f(min(p15$preco))),
   # "👉 Os preços elevados de um dia fazem manchetes. As tendências estruturais contam uma história diferente.",
   # sprintf("Portugal tem, até agora em %d, um preço grossista médio de %s €/MWh, %s ao de %d (%s €/MWh).",
   sprintf("Portugal,  tem em %d, um preço grossista médio  %s €/MWh, %s ao de %d (%s €/MWh).",
@@ -474,11 +474,11 @@ texto <- c(
     sprintf("CCGT ≈ %s €/MWh", f(ccgt))),
   " Portugal em detalhe:",
   sprintf("• Máx: %s €/MWh • Mín: %s €/MWh", f(maximo(p15$preco)), f(min(p15$preco))),
-  if (is.finite(ccgt)) se(max(p15$preco) < ccgt, "🔹 Hoje o gás natural não terá marcado o preço.",
-                          "🔹 Hoje o gás natural pode ter marcado o preço em algumas horas."),
-  sprintf("Dados relevantes (até às %s):", ate),
+  if (is.finite(ccgt)) se(max(p15$preco) < ccgt, "Hoje o gás natural não marcou o preço.",
+                          "Hoje o gás natural pode ter marcado o preço em algumas horas."),
+  sprintf("Notas (até às %s):", ate),
   sprintf("• Consumo: %s GWh", f(gwh(hj$carga))),
-  sprintf("• 🌬️ Eólica: %s GWh (média diária dos últimos 30 dias: %s GWh)", f(gwh(hj$eolica)), f(mean(ult30$v))),
+  sprintf("•  Eólica: %s GWh (média diária dos últimos 30 dias: %s GWh)", f(gwh(hj$eolica)), f(mean(ult30$v))),
   sprintf("• Solar: %s GWh (potência máxima: %s MW)", f(gwh(hj$solar)), f(maximo(hj$solar))),
   sprintf("Potência solar máxima em Espanha: %s MW, cerca de %s vezes a de Portugal.",
           f(es_max("^solar")), f(es_max("^solar") / maximo(hj$solar))),
