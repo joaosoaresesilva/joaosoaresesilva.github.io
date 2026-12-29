@@ -353,13 +353,13 @@ int(ggplot(cap, aes(mes, value, color = name)) + geom_line() + geom_point() +
       labs(x = NULL, y = "€/MWh", color = NULL))
 ```
 
-(Texto)
+Texto
 =====================================
 
 Column
 -------------------------------------
 
-### Texto para publicar
+### Texto para publicar Inpirado nas publicaºões de AV
 
 ```{r texto_dia, results='asis'}
 # ---- PREENCHER CADA DIA (só é usado se "data" for a de hoje) ----
