@@ -9,7 +9,7 @@
 # Permitir apenas os ficheiros pretendidos
 !dashboard.html
 #!dashboard_.html
-!dashboard/*.Rmd
+#!dashboard/*.Rmd
 #!dashboard/dados/**
 
 # Excluir artefactos comuns do R/knitr
